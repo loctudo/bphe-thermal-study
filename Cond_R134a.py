@@ -1,0 +1,399 @@
+import pandas as pd
+import numpy as np
+import Cond_utils
+import datetime
+import os
+import xlsxwriter
+from scipy.optimize import curve_fit
+from sklearn.metrics import r2_score, mean_absolute_error
+import matplotlib.pyplot as plt
+import statsmodels.api as sm
+import seaborn as sns
+
+# === A. Load and prepare data ===
+EXCEL_PATH = 'G:/Other computers/My Computer/JBNU/Project/PLATE HEAT EXCHANGER/DATA/0.Data/Raw/Condenser/Cond_134/0.CondTest_R134a_V3.xlsx'
+COLUMN_NAMES = [
+    "Condition", "Ref_mass_flow_kgph", "Eva_Ref_T_in", "Eva_Ref_T_out", "Eva_Water_T_in", "Eva_Water_T_out",
+    "Eva_Ref_P_in", "Eva_Ref_P_out", "Eva_Water_DP", "Cond_Ref_T_in", "Cond_Ref_T_out", "Cond_Water_T_in",
+    "Cond_Water_T_out", "Cond_Ref_P_in", "Cond_Ref_P_out", "Cond_Water_DP", "Preheater_T_in", "Pump_P_out",
+    "Hot_Water_LPM", "Chilled_Water_LPM", "Q_pre_kW"
+]
+
+# Load Excel and clean
+df_raw = pd.read_excel(EXCEL_PATH, sheet_name='Sheet1', skiprows=range(5))  
+df_raw.columns = COLUMN_NAMES
+df = df_raw.copy()
+
+# === B. Device geometry ===
+plate_params = {
+    'W': 111e-3,
+    'L': 526e-3,
+    'D_p': 23e-3,
+    'lambda': 8e-3,
+    'b': 1.15e-3,
+    'k': 16.2,
+    's': 2.3e-3,
+    't': 0.3e-3,
+    'N': 22
+}
+
+A_p, A_e, A_ch, D_h, gamma_plate, L_p, N_cp = Cond_utils.calc_geometry(plate_params)
+
+# === C. Compute thermo-physical properties and performance ===
+
+df['Ref_T_sat_Pump'] = df['Pump_P_out'].apply(lambda P: Cond_utils.calculate_Ts(P, 'R134a'))
+
+df['Ref_enthalpy_fg_Pump'] = df['Preheater_T_in'].apply(lambda T: Cond_utils.calculate_enthalpy_phase_change(T, 'R134a'))
+
+df['Ref_Cp_Pump'] = df.apply(lambda row: Cond_utils.calculate_cp_Ref(
+    row['Preheater_T_in'],
+    row['Pump_P_out'],
+    'R134a'), axis=1)
+
+df['x_in'] = df.apply(lambda row: Cond_utils.calculate_x_in(
+    row['Q_pre_kW'],
+    row['Ref_mass_flow_kgph'],
+    row['Ref_Cp_Pump'],
+    row['Ref_T_sat_Pump'],
+    row['Preheater_T_in'],
+    row['Ref_enthalpy_fg_Pump'],), axis=1)
+
+print(df['x_in'])
+
+df['Cond_Ref_T_sat'] = df.apply(lambda row: Cond_utils.calculate_Tsat(row['Cond_Ref_P_in'], row['x_in'], 'R134a'), axis=1)
+
+df['Cond_Water_t_mean'] = (df['Cond_Water_T_in'] + df['Cond_Water_T_out']) / 2
+
+df['Cond_Water_Cp'] = df['Cond_Water_t_mean'].apply(lambda T: Cond_utils.calculate_cp_water(T))
+
+df['Cond_Water_Density'] = df['Cond_Water_t_mean'].apply(lambda T: Cond_utils.calculate_density_water(T))
+
+df['Cond_Water_Viscosity'] = df['Cond_Water_t_mean'].apply(lambda T: Cond_utils.calculate_viscosity_water(T))
+
+df['Cond_Water_ThermalConductivity'] = df['Cond_Water_t_mean'].apply(lambda T: Cond_utils.calculate_thermal_conductivity_water(T))
+
+df['Cond_Water_Pr'] = df['Cond_Water_t_mean'].apply(lambda T: Cond_utils.calculate_prandtl_water(T))
+
+df['Wall_Temperature'] = (df['Cond_Water_T_in'] + df['Cond_Water_T_out'] + df['Cond_Ref_T_in'] + df['Cond_Ref_T_out']) / 4
+
+df['Wall_Viscosity'] = df['Wall_Temperature'].apply(lambda T: Cond_utils.calculate_viscosity_water(T))
+
+df['Cond_Ref_t_mean'] = (df['Cond_Ref_T_in'] + df['Cond_Ref_T_out']) / 2
+
+df['Cond_Ref_enthalpy_fg_mean'] = df['Cond_Ref_t_mean'].apply(lambda T: Cond_utils.calculate_enthalpy_phase_change(T, 'R134a'))
+
+df['Cond_Ref_rho_f_mean'] = df['Cond_Ref_t_mean'].apply(lambda T: Cond_utils.calculate_rho_l_Ref(T, 'R134a'))
+
+df['Cond_Ref_rho_g_mean'] = df['Cond_Ref_t_mean'].apply(lambda T: Cond_utils.calculate_rho_v_Ref(T, 'R134a'))
+
+df['Cond_Ref_mu_f_mean'] = df['Cond_Ref_t_mean'].apply(lambda T: Cond_utils.calculate_mu_l_Ref(T, 'R134a'))
+
+df['Cond_Ref_mu_g_mean'] = df['Cond_Ref_t_mean'].apply(lambda T: Cond_utils.calculate_mu_v_Ref(T, 'R134a'))
+
+df['Cond_Ref_Pr_lo_mean'] = df['Cond_Ref_t_mean'].apply(lambda T: Cond_utils.calculate_prandtl_Ref_liq(T, 'R134a'))
+
+df['Cond_Ref_k_lo_mean'] = df['Cond_Ref_t_mean'].apply(lambda T: Cond_utils.calculate_thermal_conductivity_Ref(T, 'R134a'))
+
+df['Cond_Ref_Viscosity_inlet'] = df.apply(lambda row: Cond_utils.calculate_viscosity_xin_Ref(row['Cond_Ref_T_in'], row['x_in'], 'R134a'), axis=1)
+
+df['Cond_Ref_Cp_inlet'] = df.apply(lambda row: Cond_utils.calculate_cp_xin_Ref(row['Cond_Ref_T_in'], row['x_in'], 'R134a'), axis=1)
+
+df['Cond_Ref_k_inlet'] = df.apply(lambda row: Cond_utils.calculate_thermal_conductivity_xin_Ref(row['Cond_Ref_T_in'], row['x_in'], 'R134a'), axis=1)
+
+df['Cond_Ref_Pr_in'] = df.apply(lambda row: Cond_utils.calculate_prandtl_xin_Ref(row['Cond_Ref_T_in'], row['x_in'], 'R134a'), axis=1)
+
+df['Cond_Ref_enthalpy_in'] = df.apply(lambda row: Cond_utils.calculate_enthalpy_Ref_inlet(row['Cond_Ref_T_in'], row['x_in'], 'R134a'), axis=1)
+
+df['Cond_Ref_v_v_sat'] = df['Cond_Ref_T_sat'].apply(lambda T: Cond_utils.calculate_specific_volume_gas(T, 'R134a'))
+
+df['Cond_Ref_v_f_sat'] = df['Cond_Ref_T_sat'].apply(lambda T: Cond_utils.calculate_specific_volume_liq(T, 'R134a'))
+
+df['Cond_Ref_v_fg_sat'] = df['Cond_Ref_v_v_sat'] - df['Cond_Ref_v_f_sat']
+
+df['Cond_Ref_rho_v_sat'] = df['Cond_Ref_T_sat'].apply(lambda T: Cond_utils.calculate_rho_v_Ref(T, 'R134a'))
+
+df['Cond_Ref_rho_f_sat'] = df['Cond_Ref_T_sat'].apply(lambda T: Cond_utils.calculate_rho_l_Ref(T, 'R134a'))
+
+df['Cond_Ref_enthalpy_v_sat'] = df['Cond_Ref_T_sat'].apply(lambda T: Cond_utils.calculate_enthalpy_Ref_gas(T, 'R134a'))
+
+df['Cond_Ref_enthalpy_f_sat'] = df['Cond_Ref_T_sat'].apply(lambda T: Cond_utils.calculate_enthalpy_Ref_liquid(T, 'R134a'))
+
+
+#df['Eva_Water_MassFlowRate'] = (df['Hot_Water_LPM'] / 60 ) * (df['Eva_Water_Density'] / 1000)
+
+#df['Eva_Water_HeatTransferRate'] = df['Eva_Water_MassFlowRate'] * df['Eva_Water_Cp'] * (df['Eva_Water_T_in'] - df['Eva_Water_T_out'])
+
+df['Cond_Water_MassFlowRate'] = (df['Chilled_Water_LPM'] / 60 ) * (df['Cond_Water_Density'] / 1000)
+
+df['Cond_Water_HeatTransferRate'] = df['Cond_Water_MassFlowRate'] * df['Cond_Water_Cp'] * (df['Cond_Water_T_out'] - df['Cond_Water_T_in'])
+
+#df['HeatBalance'] = abs(df['Cond_Water_HeatTransferRate'] - df['Eva_Water_HeatTransferRate']) / df['Eva_Water_HeatTransferRate']
+
+
+df['Cond_Ref_enthalpy_out'] = df['Cond_Ref_enthalpy_in'] - (df['Cond_Water_HeatTransferRate'] / (df['Ref_mass_flow_kgph'] / 3600))
+
+df['Cond_Ref_x_out'] = np.where(
+    (df['Cond_Ref_enthalpy_out'] - df['Cond_Ref_enthalpy_f_sat']) / 
+    (df['Cond_Ref_enthalpy_v_sat'] - df['Cond_Ref_enthalpy_f_sat']) < 0,
+    0,
+    (df['Cond_Ref_enthalpy_out'] - df['Cond_Ref_enthalpy_f_sat']) / 
+    (df['Cond_Ref_enthalpy_v_sat'] - df['Cond_Ref_enthalpy_f_sat'])
+)
+
+#df['Cond_Ref_x_out'] = (df['Cond_Ref_enthalpy_out'] - df['Cond_Ref_enthalpy_f_sat']) / (df['Cond_Ref_enthalpy_v_sat'] - df['Cond_Ref_enthalpy_f_sat'])
+
+df['Cond_Ref_x_mean'] = (df['x_in'] + df['Cond_Ref_x_out']) / 2
+
+df['Cond_Ref_DeltaX'] = abs(df['x_in'] - df['Cond_Ref_x_out'])
+
+df['Cond_Ref_rho_mean_sat'] = pow(((df['Cond_Ref_x_mean'] / df['Cond_Ref_rho_v_sat']) + ((1 - df['Cond_Ref_x_mean']) / df['Cond_Ref_rho_f_sat'])), -1)
+
+df['Cond_HeatFlux'] = df['Cond_Water_HeatTransferRate'] / A_e
+
+df['Cond_Ref_m_dot_ch'] = (df['Ref_mass_flow_kgph'] / 3600) / N_cp
+
+df['Cond_Ref_G_dot'] = df['Cond_Ref_m_dot_ch'] / A_ch
+
+df['Cond_Ref_Re'] = (df['Cond_Ref_G_dot'] * D_h) / df['Cond_Ref_Viscosity_inlet']
+
+df['Cond_Ref_LMTD'] = df.apply(lambda row: Cond_utils.calculate_LMTD(
+    row['Cond_Water_T_in'],
+    row['Cond_Water_T_out'],
+    row['Cond_Ref_T_sat']), axis=1)
+
+df['Cond_Ref_U'] = (df['Cond_Water_HeatTransferRate']) / (df['Cond_Ref_LMTD'] * A_p * (plate_params['N'] - 2))
+
+df['Cond_Water_m_dot'] = ((df['Hot_Water_LPM'] / 60 ) * (df['Cond_Water_Density'] / 1000)) / N_cp
+
+df['Cond_Water_G_dot'] = df['Cond_Water_m_dot'] / A_ch
+
+df['Cond_Water_Re'] = df['Cond_Water_G_dot'] * D_h / df['Cond_Water_Viscosity']
+
+df['Cond_Water_h'] = 0.17 * (df['Cond_Water_ThermalConductivity'] / D_h) * pow(df['Cond_Water_Re'], 0.769) * pow(df['Cond_Water_Pr'], (1/3))
+
+df['Cond_R_BPHE'] = plate_params['t'] / plate_params['k']
+
+df['Cond_Ref_h'] = 1 / ((1 / (df['Cond_Ref_U'] * 1000)) - (1 / (df['Cond_Water_h'] * 1000)) - df['Cond_R_BPHE'])
+
+df['Cond_Ref_Nu'] = df['Cond_Ref_h'] * D_h / df['Cond_Ref_k_lo_mean']
+
+df['Cond_Ref_v_m'] = (df['Cond_Ref_x_mean'] * df['Cond_Ref_v_v_sat']) + (1 - df['Cond_Ref_x_mean']) * df['Cond_Ref_v_f_sat']
+
+df['Cond_Ref_u_m'] = df['Cond_Ref_v_m'] * df['Cond_Ref_G_dot']
+
+df['Cond_Ref_DeltaPg'] = 9.81 * L_p * df['Cond_Ref_rho_mean_sat']
+
+df['Cond_Ref_DeltaPa'] = df['Cond_Ref_v_fg_sat'] * pow(df['Cond_Ref_G_dot'], 2) * df['Cond_Ref_DeltaX']
+
+df['Cond_Ref_DeltaPp'] = 1.5 * pow(df['Cond_Ref_u_m'], 2) / (2 * df['Cond_Ref_v_m'])
+
+df['Cond_Ref_DeltaPt'] = abs(df['Cond_Ref_P_out'] - df['Cond_Ref_P_in']) * 101325
+
+df['Cond_Ref_DeltaPf'] = df['Cond_Ref_DeltaPt'] - df['Cond_Ref_DeltaPp'] - df['Cond_Ref_DeltaPa'] - df['Cond_Ref_DeltaPg']
+
+df['Cond_Ref_f'] = abs(df['Cond_Ref_DeltaPf']) * (D_h / L_p) * (df['Cond_Ref_rho_mean_sat'] / (2 * pow(df['Cond_Ref_G_dot'], 2)))
+
+df['Cond_Ref_G_dot_eq'] = df['Cond_Ref_G_dot'] * ((1 - df['Cond_Ref_x_mean']) + df['Cond_Ref_x_mean'] * pow((df['Cond_Ref_rho_f_sat'] / df['Cond_Ref_rho_v_sat']),0.5))
+
+df['Cond_Ref_Re_lo'] = df['Cond_Ref_G_dot'] * D_h / df['Cond_Ref_mu_f_mean']
+
+df['Cond_Ref_Re_eq'] = df['Cond_Ref_G_dot_eq'] * D_h / df['Cond_Ref_mu_f_mean']
+
+# Tạo một DataFrame nhỏ với thông tin geometry (áp dụng cho tất cả dòng)
+geometry_df = pd.DataFrame({
+    'A_p': [A_p],
+    'A_e': [A_e],
+    'A_ch': [A_ch],
+    'D_h': [D_h],
+    'gamma_plate': [gamma_plate],
+    'L_p': [L_p],
+    'N_cp': [N_cp]
+})
+
+"""
+# === D. Lọc dữ liệu Q_pre = 0 ===
+df_q0 = df[df['Q_pre_kW'] == 0].copy()
+
+# === E. Xây dựng mô hình hồi quy ===
+def heat_transfer_model(X, a, b, c):
+    Re_lo, Re_eq, Pr_l = X
+    return a * (Re_lo ** b) * (Re_eq ** c) * (Pr_l ** (1/3))
+
+from sklearn.metrics import mean_absolute_percentage_error
+
+# Vòng lặp lọc theo sai số
+error_threshold = 20   # bắt đầu với sai số cho phép 20%
+improvement = True
+current_data = df_q0.copy()
+
+results = []
+
+while improvement and len(current_data) > 5:
+    # X data
+    X_data = np.array([
+        current_data['Cond_Ref_Re_lo'],
+        current_data['Cond_Ref_Re_eq'],
+        current_data['Cond_Ref_Pr_lo_mean']
+    ])
+    y_data = current_data['Cond_Ref_h']
+
+    # Fit mô hình
+    popt, _ = curve_fit(heat_transfer_model, X_data, y_data, maxfev=10000)
+    a, b, c = popt
+
+    y_pred = heat_transfer_model(X_data, a, b, c)
+
+    # Metrics
+    r2 = r2_score(y_data, y_pred)
+    mape = mean_absolute_percentage_error(y_data, y_pred) * 100
+    abs_error = np.abs((y_data - y_pred) / y_data) * 100
+    max_error = np.max(abs_error)
+
+    print(f"Data size: {len(current_data)} | R²={r2:.4f} | MAPE={mape:.2f}% | Max error={max_error:.2f}%")
+
+    if r2 >= 0.9 and mape <= 10 and max_error <= 20:
+        improvement = False
+    else:
+        # lọc bỏ các điểm có sai số > threshold
+        current_data['AbsError'] = abs_error
+        current_data = current_data[current_data['AbsError'] <= error_threshold].copy()
+        error_threshold -= 2
+
+print("\n=== Hệ số hồi quy cuối cùng ===")
+print(f"a = {a:.6f}, b = {b:.6f}, c = {c:.6f}")
+print(f"R² = {r2:.4f}, MAPE = {mape:.2f}%, Max error = {max_error:.2f}%")
+
+# Vẽ scatter Experimental vs Predicted h
+plt.figure(figsize=(6,6))
+plt.scatter(y_data, y_pred, alpha=0.6, label='Predicted vs Experimental')
+plt.plot([min(y_data), max(y_data)], [min(y_data), max(y_data)], 'r--', label='Ideal')
+plt.xlabel('Experimental h (W/m²·K)')
+plt.ylabel('Predicted h (W/m²·K)')
+plt.title(f'Correlation of h | R²={r2:.4f}, MAPE={mape:.2f}%, Max error={max_error:.2f}%')
+plt.legend()
+plt.grid(True)
+plt.axis('equal')
+plt.show()
+
+
+# === F. Tính Nu theo công thức mới ===
+current_data['Cond_Ref_h_pred'] = y_pred
+current_data['Cond_Ref_Nu_pred'] = current_data['Cond_Ref_h_pred'] * D_h / current_data['Cond_Ref_k_lo_mean']
+
+# So sánh Nu
+y_Nu_exp = current_data['Cond_Ref_Nu']
+y_Nu_pred = current_data['Cond_Ref_Nu_pred']
+
+r2_nu = r2_score(y_Nu_exp, y_Nu_pred)
+mape_nu = mean_absolute_percentage_error(y_Nu_exp, y_Nu_pred) * 100
+max_error_nu = np.max(np.abs((y_Nu_exp - y_Nu_pred) / y_Nu_exp) * 100)
+
+print("\n=== So sánh Nu (Exp vs Pred) ===")
+print(f"Số điểm so sánh: {len(y_Nu_exp)}")
+print(f"R² = {r2_nu:.4f}")
+print(f"MAPE = {mape_nu:.2f}%")
+print(f"Max error = {max_error_nu:.2f}%")
+
+# Vẽ scatter Nu
+plt.figure(figsize=(6,6))
+plt.scatter(y_Nu_exp, y_Nu_pred, alpha=0.6, label='Nu_pred vs Nu_exp')
+plt.plot([min(y_Nu_exp), max(y_Nu_exp)], [min(y_Nu_exp), max(y_Nu_exp)], 'r--', label='Ideal')
+plt.xlabel('Experimental Nu')
+plt.ylabel('Predicted Nu')
+plt.title(f'So sánh Nu | R²={r2_nu:.4f}, MAPE={mape_nu:.2f}%, Max error={max_error_nu:.2f}%')
+plt.legend()
+plt.grid(True)
+plt.axis('equal')
+plt.show()
+
+
+# === Hồi quy log-log cho f ===
+def regression_loglog(data):
+    # Chuẩn bị dữ liệu log
+    X1 = np.log(data['Cond_Ref_Re_lo'].values)
+    X2 = np.log(data['Cond_Ref_Re_eq'].values)
+    y = np.log(data['Cond_Ref_f'].values)
+
+    # Ma trận thiết kế
+    X = np.vstack([np.ones(len(X1)), -X1, -X2]).T
+    coeffs, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
+
+    ln_a, b, c = coeffs
+    a = np.exp(ln_a)
+
+    # Tính f dự đoán
+    f_pred = a / (data['Cond_Ref_Re_lo']**b * data['Cond_Ref_Re_eq']**c)
+
+    return a, b, c, f_pred
+
+def evaluate(y_true, y_pred):
+    r2 = r2_score(y_true, y_pred)
+    mape = np.mean(np.abs((y_true - y_pred) / y_true)) * 100
+    max_error = np.max(np.abs((y_true - y_pred) / y_true)) * 100
+    return r2, mape, max_error
+
+# === Vòng lặp ===
+current_data = df.copy()   # dùng toàn bộ dữ liệu
+error_threshold = 30       # sai số % ban đầu
+improvement = True
+
+while improvement and len(current_data) > 10:
+    a, b, c, f_pred = regression_loglog(current_data)
+    r2, mape, max_err = evaluate(current_data['Cond_Ref_f'].values, f_pred)
+
+    print(f"R²={r2:.4f}, MAPE={mape:.2f}%, Max error={max_err:.2f}% | Data points={len(current_data)}")
+    print(f"f = {a:.3e} / (Re_lo^{b:.3f} * Re_eq^{c:.3f})")
+
+    if (r2 >= 0.9) and (mape <= 10) and (max_err <= 20):
+        print("✅ Điều kiện thỏa mãn, dừng.")
+        improvement = False
+    else:
+        # Lọc outliers theo %error > error_threshold
+        errors = np.abs((current_data['Cond_Ref_f'].values - f_pred) / current_data['Cond_Ref_f'].values) * 100
+        mask = errors <= error_threshold
+        current_data = current_data[mask].copy()
+        error_threshold -= 2  # giảm ngưỡng sai số
+
+plt.figure(figsize=(6,6))
+plt.scatter(current_data['Cond_Ref_f'], f_pred, alpha=0.7, label='Predicted vs Experimental')
+min_val = min(current_data['Cond_Ref_f'].min(), f_pred.min())
+max_val = max(current_data['Cond_Ref_f'].max(), f_pred.max())
+plt.plot([min_val, max_val], [min_val, max_val], 'r--', label='Ideal (y=x)')
+
+plt.xlabel('Experimental f')
+plt.ylabel('Predicted f')
+plt.title(f"So sánh f (R²={r2:.4f}, MAPE={mape:.2f}%, Max error={max_err:.2f}%)")
+plt.legend()
+plt.axis('equal')
+plt.grid(True)
+plt.show()
+"""
+
+# Lấy thời gian hiện tại và định dạng tên file
+now = datetime.datetime.now()
+timestamp = now.strftime("%Y%m%d_%H%M%S")  # định dạng: 20250729_235959
+
+# Tên file đầu ra có thời gian
+file_name = f"Cond_R134a_result_{timestamp}.xlsx"
+
+# Đường dẫn thư mục lưu
+output_dir = "G:/Other computers/My Computer/JBNU/Project/PLATE HEAT EXCHANGER/DATA/0.Data/Raw/Condenser"
+output_path = os.path.join(output_dir, file_name)
+
+# Xuất DataFrame ra Excel
+#df.to_excel(output_path, index=False)
+
+# === E. Xuất ra file Excel với cả geometry và df ===
+with pd.ExcelWriter(output_path, engine='xlsxwriter') as writer:
+    # Ghi geometry trước (từ dòng 0)
+    geometry_df.to_excel(writer, sheet_name='Sheet1', index=False, startrow=0)
+
+    # Ghi df từ dòng tiếp theo (cách ra 2 dòng)
+    df.to_excel(writer, sheet_name='Sheet1', index=False, startrow=geometry_df.shape[0] + 2)
+
+
+print(f"✅ File đã được xuất thành công tại: {output_path}")
+
+# === D. Save results ===
+#results_df.to_excel("Output_Eva134a_Results.xlsx", index=False)
+#print("✅ Đã lưu kết quả vào Output_Eva134a_Results.xlsx")
